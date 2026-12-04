@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -9,7 +10,30 @@ import numpy as np
 from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel, Field, field_validator
 
-from .engine import TrainingEngine
+from .engine import DriftVersionOutOfRange, TrainingEngine
+
+
+# ------------------------------------------------------------------ configuration
+
+
+def _drift_window_size_from_env() -> int:
+    """Configurable N: number of most recent successful updates whose
+    versions remain queryable by the drift endpoint."""
+
+    raw = os.environ.get("DRIFT_WINDOW_SIZE")
+    if raw is None or raw.strip() == "":
+        return 20
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise RuntimeError(
+            f"DRIFT_WINDOW_SIZE must be a positive integer, got {raw!r}"
+        ) from exc
+    if value < 1:
+        raise RuntimeError(
+            f"DRIFT_WINDOW_SIZE must be a positive integer, got {value}"
+        )
+    return value
 
 
 # --------------------------------------------------------------------- schemas
@@ -103,13 +127,67 @@ class SubmitResult(BaseModel):
     batch: BatchOut
 
 
+class DriftBatchImpact(BaseModel):
+    batch_id: str
+    committed_version: int
+    station_id: int | None
+    change: float = Field(
+        description="Conversion value after the batch entered the model minus "
+        "the value just before it; computed from the weights actually in "
+        "effect, so a stale-gradient batch is still measured by its real "
+        "before/after difference."
+    )
+
+
+class DriftWindowInfo(BaseModel):
+    window_size: int = Field(description="Configured N (recent successful updates)")
+    window_start_version: int
+    window_end_version: int
+
+
+class DriftReport(BaseModel):
+    measured_x: float
+    start_version: int
+    end_version: int
+    start_value: float = Field(
+        description="Conversion value of the measured reading under the start-version weights"
+    )
+    end_value: float = Field(
+        description="Conversion value of the measured reading under the end-version weights"
+    )
+    net_change: float = Field(description="end_value - start_value")
+    has_net_drift: bool = Field(
+        description="False when net_change is zero: the positive and negative "
+        "influences cancelled out and there is no net drift."
+    )
+    top_batches: list[DriftBatchImpact] = Field(
+        description="At most three batches whose change points the same way as "
+        "the net change, largest magnitude first; equal magnitudes keep "
+        "commit (entry-to-model) order. Empty when there is no net drift."
+    )
+    window: DriftWindowInfo
+
+
 # --------------------------------------------------------------------- app
 
 
-def create_app(engine: TrainingEngine | None = None) -> FastAPI:
+def create_app(
+    engine: TrainingEngine | None = None,
+    *,
+    drift_window_size: int | None = None,
+) -> FastAPI:
+    if engine is None:
+        engine = TrainingEngine(
+            drift_window_size=(
+                drift_window_size
+                if drift_window_size is not None
+                else _drift_window_size_from_env()
+            )
+        )
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        app.state.engine = engine or TrainingEngine()
+        app.state.engine = engine
         await app.state.engine.start()
         try:
             yield
@@ -191,6 +269,65 @@ def create_app(engine: TrainingEngine | None = None) -> FastAPI:
         station_or_404(station_id)
         eng().update_station(station_id, patch.model_dump(exclude_unset=True))
         return StationOut(**eng().station_view(station_id))
+
+    @app.get("/drift/attribution", response_model=DriftReport)
+    async def drift_attribution(
+        measured_x: float = Query(
+            description="Measured probe reading whose converted value is compared"
+        ),
+        start_version: int = Query(
+            ge=0, description="Window start model version (inclusive)"
+        ),
+        end_version: int = Query(
+            ge=0, description="Window end model version (inclusive)"
+        ),
+    ) -> DriftReport:
+        """Attribute conversion-value drift to the batches committed between
+        two model versions.
+
+        The queryable range is the window formed by the N most recent
+        successful updates, including the anchor version at the window start.
+        The window is snapshotted when the query begins, so batches the two
+        stations commit while this request is handled do not move it.
+        """
+
+        if not np.isfinite(measured_x):
+            raise HTTPException(
+                status_code=422, detail="measured_x must be a finite number"
+            )
+        if start_version > end_version:
+            window_start, window_end = eng().drift_query_range()
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "message": (
+                        "start_version must not be greater than end_version; "
+                        f"queryable range is versions {window_start}..{window_end}"
+                    ),
+                    "window_start_version": window_start,
+                    "window_end_version": window_end,
+                },
+            )
+        try:
+            report = eng().drift_report(
+                float(measured_x), start_version, end_version
+            )
+        except DriftVersionOutOfRange as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "message": (
+                        f"{exc.args[0]}; only versions produced by the last "
+                        f"{eng().drift_window_size} successful updates can be "
+                        "queried (the window start is included)"
+                    ),
+                    "requested_start_version": exc.requested_start,
+                    "requested_end_version": exc.requested_end,
+                    "window_start_version": exc.window_start,
+                    "window_end_version": exc.window_end,
+                },
+            ) from exc
+        return DriftReport(**report)
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:

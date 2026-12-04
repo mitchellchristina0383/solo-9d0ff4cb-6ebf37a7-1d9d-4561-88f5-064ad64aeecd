@@ -7,6 +7,10 @@ services:
       - "8000:8000"
     environment:
       - PYTHONUNBUFFERED=1
+      # N: drift queries may only span versions from the last N successful
+      # updates (the window-start anchor version is included). Override with
+      # DRIFT_WINDOW_SIZE=... docker compose up --build.
+      - DRIFT_WINDOW_SIZE=${DRIFT_WINDOW_SIZE:-10}
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0) if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2).status == 200 else sys.exit(1)"]
       interval: 10s

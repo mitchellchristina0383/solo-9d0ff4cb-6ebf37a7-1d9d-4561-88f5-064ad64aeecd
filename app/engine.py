@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Literal
@@ -34,6 +35,25 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 BatchStatus = Literal["queued", "running", "committed", "failed"]
+
+
+class DriftVersionOutOfRange(ValueError):
+    """A drift query named a version outside the retained N-update window."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        requested_start: int,
+        requested_end: int,
+        window_start: int,
+        window_end: int,
+    ) -> None:
+        super().__init__(message)
+        self.requested_start = requested_start
+        self.requested_end = requested_end
+        self.window_start = window_start
+        self.window_end = window_end
 
 
 def utcnow() -> datetime:
@@ -83,6 +103,25 @@ class BatchRecord:
         return int(self.samples.shape[0])
 
 
+@dataclass(frozen=True)
+class VersionEntry:
+    """Immutable snapshot of one model version produced by a successful update.
+
+    Version 0 is the initial model (``batch_id`` is ``None``); every later
+    entry records the weights *after* one batch committed, together with the
+    ordered commit sequence (the version itself). Entries are never mutated,
+    so a drift query that snapshots its window at the start keeps using them
+    even after newer commits push the same versions out of the retained
+    window.
+    """
+
+    version: int
+    weights: np.ndarray
+    batch_id: str | None
+    station_id: int | None
+    committed_at: datetime | None
+
+
 @dataclass
 class _Station:
     station_id: int
@@ -126,12 +165,16 @@ class TrainingEngine:
         *,
         initial_intercept: float = 0.0,
         initial_slope: float = 0.0,
+        drift_window_size: int = 20,
     ) -> None:
         if station_configs is None:
             station_configs = {
                 1: StationConfig(latency_ms=100.0, max_staleness=2),
                 2: StationConfig(latency_ms=400.0, max_staleness=2),
             }
+        if not isinstance(drift_window_size, int) or drift_window_size < 1:
+            raise ValueError("drift_window_size must be a positive integer")
+        self._drift_window_size = drift_window_size
         self._weights = np.array(
             [initial_intercept, initial_slope], dtype=np.float64
         )
@@ -140,6 +183,19 @@ class TrainingEngine:
         self._total_recomputes = 0
         self._last_update_at: datetime | None = None
         self._last_batch_id: str | None = None
+
+        # Version history, ordered by version. Only the last N+1 entries are
+        # retained: the drift query window covers the N most recent successful
+        # updates plus the anchor version before the first of them.
+        self._history: list[VersionEntry] = [
+            VersionEntry(
+                version=0,
+                weights=self._weights.copy(),
+                batch_id=None,
+                station_id=None,
+                committed_at=None,
+            )
+        ]
 
         self._batches: dict[str, BatchRecord] = {}
         self._stations: dict[int, _Station] = {
@@ -238,6 +294,120 @@ class TrainingEngine:
         )
         return records[:limit]
 
+    # --------------------------------------------------------- drift attribution
+
+    @property
+    def drift_window_size(self) -> int:
+        return self._drift_window_size
+
+    def drift_query_range(self) -> tuple[int, int]:
+        """Inclusive ``(oldest, latest)`` version window queryable right now.
+
+        The window holds the versions produced by the N most recent
+        successful updates, including the anchor version before the first of
+        those updates. With fewer than N updates it starts at version 0.
+        """
+
+        return self._history[0].version, self._version
+
+    @staticmethod
+    def _converted_value(weights: np.ndarray, measured_x: float) -> float:
+        """Probe conversion value under ``y_hat = intercept + slope * x``."""
+
+        return float(weights[0] + weights[1] * measured_x)
+
+    def drift_report(
+        self, measured_x: float, start_version: int, end_version: int
+    ) -> dict[str, Any]:
+        """Attribute conversion-value drift between two committed versions.
+
+        The queryable window is snapshotted at entry: it is computed entirely
+        from immutable ``VersionEntry`` snapshots, so batches the two stations
+        commit while this method runs (including commits that push queried
+        versions out of the retained window) cannot change the answer.
+
+        Per-batch impact is the conversion value after the batch entered the
+        model minus the value just before, i.e. based on the weights actually
+        in effect around that commit. A batch whose gradient was computed on
+        an older snapshot therefore still counts by its *real* before/after
+        weight difference, not by the stale gradient it carried.
+        """
+
+        if not math.isfinite(measured_x):
+            raise ValueError("measured_x must be finite")
+        if not isinstance(start_version, int) or not isinstance(end_version, int):
+            raise ValueError("versions must be integers")
+
+        window_start, window_end = self.drift_query_range()
+        for label, version in (
+            ("start_version", start_version),
+            ("end_version", end_version),
+        ):
+            if version < window_start or version > window_end:
+                raise DriftVersionOutOfRange(
+                    f"{label}={version} is outside the queryable window",
+                    requested_start=start_version,
+                    requested_end=end_version,
+                    window_start=window_start,
+                    window_end=window_end,
+                )
+        if start_version > end_version:
+            raise ValueError("start_version must not be greater than end_version")
+
+        # Local snapshot of the immutable entries covering the full interval.
+        entries = [
+            entry
+            for entry in self._history
+            if start_version <= entry.version <= end_version
+        ]
+        start_entry, end_entry = entries[0], entries[-1]
+        start_value = self._converted_value(start_entry.weights, measured_x)
+        end_value = self._converted_value(end_entry.weights, measured_x)
+        net_change = end_value - start_value
+
+        # Every entry strictly after the start anchor is one committed batch.
+        impacts: list[dict[str, Any]] = []
+        for prev, entry in zip(entries, entries[1:]):
+            before = self._converted_value(prev.weights, measured_x)
+            after = self._converted_value(entry.weights, measured_x)
+            impacts.append(
+                {
+                    "batch_id": entry.batch_id,
+                    "committed_version": entry.version,
+                    "station_id": entry.station_id,
+                    "change": after - before,
+                }
+            )
+
+        # Same-direction contributors only. Zero net drift means no direction,
+        # hence no contributing batches.
+        if net_change > 0.0:
+            same_direction = [item for item in impacts if item["change"] > 0.0]
+        elif net_change < 0.0:
+            same_direction = [item for item in impacts if item["change"] < 0.0]
+        else:
+            same_direction = []
+
+        # Largest magnitude first; equal magnitudes keep commit (entry) order.
+        same_direction.sort(key=lambda item: (-abs(item["change"]), item["committed_version"]))
+        top_batches = same_direction[:3]
+
+        return {
+            "measured_x": float(measured_x),
+            "start_version": start_version,
+            "end_version": end_version,
+            "start_value": start_value,
+            "end_value": end_value,
+            "net_change": net_change,
+            "has_net_drift": net_change != 0.0,
+            "top_batches": top_batches,
+            "window": {
+                "window_size": self._drift_window_size,
+                "window_start_version": window_start,
+                "window_end_version": window_end,
+            },
+        }
+
     # ----------------------------------------------------------------- writes
 
     async def submit_batch(
@@ -307,6 +477,22 @@ class TrainingEngine:
         now = utcnow()
         self._last_update_at = now
         self._last_batch_id = record.batch_id
+
+        # Append the immutable post-commit snapshot, then keep only the
+        # anchor + N most recent updates (N+1 entries). Entries that leave
+        # the retained window become unqueryable as range endpoints.
+        self._history.append(
+            VersionEntry(
+                version=self._version,
+                weights=self._weights.copy(),
+                batch_id=record.batch_id,
+                station_id=record.station_id,
+                committed_at=now,
+            )
+        )
+        retain = self._drift_window_size + 1
+        if len(self._history) > retain:
+            del self._history[: len(self._history) - retain]
 
         record.status = "committed"
         record.committed_version = self._version
